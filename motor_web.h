@@ -3,6 +3,10 @@
 
 #include <WiFi.h>
 #include "esp_wifi.h"
+// esp_wifi_ap_get_sta_list_with_ip(): resolve the IP address (DHCP lease, else
+// ARP) of each station attached to the AP, so the client list can show — and
+// link to — every client's IP.
+#include "esp_wifi_ap_get_sta_list.h"
 #include <WebServer.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/timers.h"
@@ -130,6 +134,10 @@ static void handleSetPara() {
   if (server.hasArg("spd_zero"))       p.spd_zero = constrain(server.arg("spd_zero").toInt(), -40000, 40000); // to-Zero Spd: -40000..40000
   if (server.hasArg("rpa_zero"))       p.rpa_zero = constrain(server.arg("rpa_zero").toInt(), 0, 60000);       // to-Zero RPA: 0..60000
   if (server.hasArg("approach_zero"))  p.approach_zero_ms = constrain(server.arg("approach_zero").toInt(), 50, 60000);
+  // to-Zero position target (deg) for the position-loop releases (pos+spd /
+  // position / mixed). No lower clamp: a negative entry is as valid as a
+  // positive one (the control task signs it per side anyway).
+  if (server.hasArg("pos_zero"))       p.pos_zero = server.arg("pos_zero").toFloat();
   // shared
   if (server.hasArg("cooldown"))       p.cooldown_ms = constrain(server.arg("cooldown").toInt(), 0, 60000);
   if (server.hasArg("overlap"))        p.overlap_ms = constrain(server.arg("overlap").toInt(), 0, 5000);
@@ -153,22 +161,20 @@ static void handleSetPara() {
 
 // Set the control mode: ?mode=0 -> pos+spd loop (comm_can_set_pos_spd),
 // ?mode=1 -> speed-only loop (comm_can_set_rpm), ?mode=2 -> equation mode,
-// ?mode=3 -> position loop (comm_can_set_pos, no time constant).
+// ?mode=3 -> position loop (comm_can_set_pos, no time constant),
+// ?mode=4 -> mixed loop (velocity loop to-Pos, position loop to-Zero).
 // Takes effect immediately; exactly one mode is active at a time.
 static void handleSetMode() {
   motor_params_t p;
   motor_params_get(&p);
 
-  if (server.hasArg("mode")) p.mode = (motor_mode_t)constrain(server.arg("mode").toInt(), 0, 3);
+  if (server.hasArg("mode")) p.mode = (motor_mode_t)constrain(server.arg("mode").toInt(), 0, MODE_MIXED);
 
   // Refresh the equation outputs when switching into equation mode.
   if (p.mode == MODE_EQUATION) motor_equation_compute(&p);
 
   motor_params_set(&p);
-  const char *name = (p.mode == MODE_POS_SPD) ? "mode: pos_spd" :
-                     (p.mode == MODE_RPM)     ? "mode: rpm"     :
-                     (p.mode == MODE_POS)     ? "mode: pos"     : "mode: equation";
-  server.send(200, "text/plain", name);
+  server.send(200, "text/plain", motor_mode_name(p.mode));
 }
 
 static void handleStatus() {
@@ -179,11 +185,7 @@ static void handleStatus() {
   s += "running: ";
   s += g_running ? "YES" : "no";
   s += ", phase: "; s += motor_phase_name();
-  s += ", mode: ";
-  if (p.mode == MODE_POS_SPD)      s += "POS_SPD (pos+spd)";
-  else if (p.mode == MODE_RPM)     s += "RPM (speed-only)";
-  else if (p.mode == MODE_POS)     s += "POS (position loop)";
-  else                             s += "EQUATION (equation)";
+  s += ", mode: "; s += motor_mode_name(p.mode);
   s += ", tight: "; s += g_tight ? "YES" : "no";
   s += "\n";
   // Machine-readable mode id so the page can sync its selector.
@@ -202,6 +204,7 @@ static void handleStatus() {
   s += "\nspd_zero="; s += (int)p.spd_zero;
   s += "\nrpa_zero="; s += (int)p.rpa_zero;
   s += "\napproach_zero="; s += p.approach_zero_ms;
+  s += "\npos_zero="; s += p.pos_zero;
   s += "\ncooldown="; s += p.cooldown_ms;
   s += "\noverlap="; s += p.overlap_ms;
   s += " ms\n";
@@ -258,9 +261,15 @@ static void handleStatus() {
   server.send(200, "text/plain", s);
 }
 
-// Debug endpoint: list AP-connected stations with RSSI. Polled by the page
-// once per second. Per-station throughput is not exposed by the ESP32 WiFi
-// API, so only MAC + RSSI are available.
+// Debug endpoint: list AP-connected stations with RSSI and IP. Polled by the
+// page once per second. Per-station throughput is not exposed by the ESP32 WiFi
+// API, so only MAC + RSSI + IP are available.
+//
+// esp_wifi_ap_get_sta_list() only reports the associated stations (MAC/RSSI),
+// so esp_wifi_ap_get_sta_list_with_ip() is used to fill in each station's IPv4
+// from the AP netif's DHCP leases, falling back to the lwIP ARP table for a
+// client with a static address. A station still without an IP comes back as
+// 0.0.0.0, which the page simply does not turn into a link.
 static void handleWifi() {
   String s;
   int n = WiFi.softAPgetStationNum();
@@ -269,17 +278,36 @@ static void handleWifi() {
   s += "\n";
 
   wifi_sta_list_t sta_list;
-  esp_wifi_ap_get_sta_list(&sta_list);
+  memset(&sta_list, 0, sizeof(sta_list));
+  if (esp_wifi_ap_get_sta_list(&sta_list) != ESP_OK) sta_list.num = 0;
 
-  for (int i = 0; i < sta_list.num && i < 4; i++) {
+  wifi_sta_mac_ip_list_t with_ip;
+  memset(&with_ip, 0, sizeof(with_ip));
+  bool ip_ok = (sta_list.num > 0 &&
+                esp_wifi_ap_get_sta_list_with_ip(&sta_list, &with_ip) == ESP_OK);
+
+  for (int i = 0; i < sta_list.num && i < ESP_WIFI_MAX_CONN_NUM; i++) {
     wifi_sta_info_t sta = sta_list.sta[i];
-    char line[64];
+    char line[96];
     snprintf(line, sizeof(line), "sta%d: %02X:%02X:%02X:%02X:%02X:%02X  rssi=%d dBm\n",
              i + 1,
              sta.mac[0], sta.mac[1], sta.mac[2],
              sta.mac[3], sta.mac[4], sta.mac[5],
              sta.rssi);
     s += line;
+    if (!ip_ok) continue;
+    // The IP is network byte order inside a uint32_t; unpacking it byte by
+    // byte keeps the dotted-quad exact without pulling in lwip/ip4_addr.h.
+    const uint8_t *ip = (const uint8_t *)&with_ip.sta[i].ip.addr;
+    // 0.0.0.0 = no lease and no ARP entry yet (client still handshaking, or a
+    // static client the AP has not seen on the wire). Reported as "pending" so
+    // the page knows not to render a link.
+    char ipline[48];
+    if (ip[0] | ip[1] | ip[2] | ip[3])
+      snprintf(ipline, sizeof(ipline), "  ip=%u.%u.%u.%u\n", ip[0], ip[1], ip[2], ip[3]);
+    else
+      snprintf(ipline, sizeof(ipline), "  ip=pending\n");
+    s += ipline;
   }
   server.send(200, "text/plain", s);
 }

@@ -28,7 +28,7 @@ static const char INDEX_HTML[] = R"rawliteral(
   </style>
 </head>
 <body>
-  <h1>Motor Control 2026-11-12-9PM</h1>
+  <h1>Motor Control 2026-12-23</h1>
 
   <div class="floatbar">
     <div class="canerr" id="canerr"></div>
@@ -65,6 +65,9 @@ static const char INDEX_HTML[] = R"rawliteral(
     </label><br>
     <label style="font-weight:normal; display:inline;">
       <input type="radio" name="mode_sel" value="3" onchange="setMode(3)"> Position Loop
+    </label><br>
+    <label style="font-weight:normal; display:inline;">
+      <input type="radio" name="mode_sel" value="4" onchange="setMode(4)"> Mixed Mode
     </label>
   </div>
 
@@ -100,16 +103,18 @@ static const char INDEX_HTML[] = R"rawliteral(
       <input type="number" name="spd_pos" id="spd_pos" value="40000" min="-40000" max="40000">
       <label id="lbl_rpa_pos">RPA (0..60000) &mdash; Position Velocity Loop only</label>
       <input type="number" name="rpa_pos" id="rpa_pos" value="60000" min="0" max="60000">
-      <label id="lbl_approach_pos">Lift time (ms) &mdash; Velocity Loop only</label>
+      <label id="lbl_approach_pos">Lift time (ms) &mdash; Velocity Loop / Mixed Mode only</label>
       <input type="number" name="approach_pos" id="approach_pos" value="1000" min="50">
 
       <p style="margin:12px 0 4px; font-weight:bold;">To Zero (R&rarr;0, L&rarr;0)</p>
-      <label id="lbl_spd_zero">Spd (-40000..40000) &mdash; not used by Position Loop</label>
+      <label id="lbl_spd_zero">Spd (-40000..40000) &mdash; not used by Position Loop / Mixed Mode</label>
       <input type="number" name="spd_zero" id="spd_zero" value="40000" min="-40000" max="40000">
       <label id="lbl_rpa_zero">RPA (0..60000) &mdash; Position Velocity Loop only</label>
       <input type="number" name="rpa_zero" id="rpa_zero" value="60000" min="0" max="60000">
       <label id="lbl_approach_zero">Release nominal time (ms) &mdash; Velocity Loop only</label>
       <input type="number" name="approach_zero" id="approach_zero" value="1000" min="50">
+      <label id="lbl_pos_zero">Position (deg) &mdash; Position Velocity / Position Loop / Mixed Mode (0 = origin)</label>
+      <input type="number" step="any" name="pos_zero" id="pos_zero" value="0">
 
       <p style="margin:12px 0 4px; font-weight:bold;">Shared</p>
       <label>Cooldown (ms)</label>
@@ -162,15 +167,15 @@ static const char INDEX_HTML[] = R"rawliteral(
     function cmd(path) {
       fetch(path).catch(function () {});
     }
-    // mode: 0 = pos+spd, 1 = speed-only (RPM), 2 = equation, 3 = position loop.
-    // Exactly one active.
+    // mode: 0 = pos+spd, 1 = speed-only (RPM), 2 = equation, 3 = position loop,
+    // 4 = mixed (velocity loop to Pos, position loop to Zero). Exactly one active.
     function setMode(m) {
       fetch('/set_mode?mode=' + m).catch(function () {});
     }
     // All parameter field ids, in send order. Fields hidden for the current
     // mode are skipped so their stored values persist on the device.
     var PARA_IDS = ['pos', 'spd_pos', 'rpa_pos', 'approach_pos',
-                    'spd_zero', 'rpa_zero', 'approach_zero', 'cooldown'];
+                    'spd_zero', 'rpa_zero', 'approach_zero', 'pos_zero', 'cooldown'];
     // Equation-mode field ids (sent by setEq, auto-populated from /status).
     var EQ_IDS = ['eq_T', 'eq_SL', 'eq_L', 'eq_Lp', 'eq_LD', 'eq_H'];
     function setPara(e) {
@@ -245,21 +250,30 @@ static const char INDEX_HTML[] = R"rawliteral(
     // Show/hide the sections and fields that don't apply to this mode.
     // Each parameter field is visible only in the modes listed in FIELD_MODES.
     // modeId: 0 = pos+spd (Position Velocity Loop), 1 = velocity loop (RPM),
-    // 2 = equation (whole Motor Parameters group hidden), 3 = position loop.
+    // 2 = equation (whole Motor Parameters group hidden), 3 = position loop,
+    // 4 = mixed (velocity loop to Pos + position loop to Zero).
     //   pos:           Position Velocity (0) + Position Loop (3)
-    //   spd_pos/zero:  Position Velocity (0) + Velocity Loop (1)
-    //   rpa_pos/zero:  Position Velocity (0) only — RPA is the pos_spd
+    //   spd_pos:       Position Velocity (0) + Velocity Loop (1) + Mixed (4)
+    //                  (mixed mode's "to Pos" IS the velocity loop)
+    //   rpa_pos:       Position Velocity (0) only — RPA is the pos_spd
     //                  acceleration field; the velocity loop has no RPA, so it
-    //                  must stay hidden in Velocity Loop mode.
-    //   approach_*:    Velocity Loop (1) only (phase nominal times)
+    //                  must stay hidden in Velocity Loop / Mixed mode.
+    //   approach_pos:  Velocity Loop (1) + Mixed (4) (lift nominal time)
+    //   spd_zero:      Position Velocity (0) + Velocity Loop (1)
+    //                  (mixed mode's release is a position loop — no speed)
+    //   rpa_zero:      Position Velocity (0) only
+    //   approach_zero: Velocity Loop (1) only (mixed release has no time limit)
+    //   pos_zero:      Position Velocity (0) + Position Loop (3) + Mixed (4)
+    //                  (the to-Zero target of every position-loop release)
     var FIELD_MODES = {
       pos:           [0, 3],
-      spd_pos:       [0, 1],
+      spd_pos:       [0, 1, 4],
       rpa_pos:       [0],
-      approach_pos:  [1],
+      approach_pos:  [1, 4],
       spd_zero:      [0, 1],
       rpa_zero:      [0],
-      approach_zero: [1]
+      approach_zero: [1],
+      pos_zero:      [0, 3, 4]
     };
     function applyModeUI(modeId) {
       // para_section + overlap_section are one group: hidden in equation mode.
@@ -267,8 +281,20 @@ static const char INDEX_HTML[] = R"rawliteral(
       if (paraGrp) paraGrp.style.display = (modeId === 2) ? 'none' : '';
       var eqSec = document.getElementById('eq_section');
       if (eqSec) eqSec.style.display = (modeId === 2) ? '' : 'none';
+      // Overlap needs a release with a nominal end time to count back from, so
+      // only the pure velocity-loop modes apply it. Mixed mode shows the field
+      // (it is part of the shared parameter set) but greyed out with a note,
+      // since its release ends on position tolerance.
       var ovSec = document.getElementById('overlap_section');
-      if (ovSec) ovSec.style.display = (modeId === 1) ? '' : 'none';
+      if (ovSec) ovSec.style.display = (modeId === 1 || modeId === 4) ? '' : 'none';
+      var ovNa = document.getElementById('overlap_na');
+      if (ovNa) ovNa.style.display = (modeId === 4) ? '' : 'none';
+      var ovForm = ovSec ? ovSec.querySelector('form') : null;
+      if (ovForm) {
+        var off = (modeId === 4);
+        ovForm.style.opacity = off ? '.4' : '';
+        ovForm.style.pointerEvents = off ? 'none' : '';
+      }
       // Show each field (and its lbl_<id> label) only in its applicable modes.
       for (var id in FIELD_MODES) {
         if (!FIELD_MODES.hasOwnProperty(id)) continue;
@@ -374,10 +400,30 @@ static const char INDEX_HTML[] = R"rawliteral(
     }, 100);
 
     // Debug: refresh the AP client list once per second.
+    // Each client's IP is rendered as a link so it can be opened straight from
+    // this page (the other devices on the AP — e.g. the IMU boards — serve
+    // their own pages). The text is device-generated "staN: MAC rssi=… / ip=…"
+    // lines, rebuilt here rather than dumped raw so the addresses are clickable.
+    // HTML-escaping is unnecessary: the only content is hex, digits and dots.
+    function renderWifi(t) {
+      var lines = t.split('\n');
+      var out = '';
+      for (var w = 0; w < lines.length; w++) {
+        var ln = lines[w];
+        if (!ln) continue;
+        var ip = ln.match(/^\s*ip=(\d+\.\d+\.\d+\.\d+)\s*$/);
+        if (ip) {
+          out += '  <a href="http://' + ip[1] + '/" target="_blank" rel="noopener">' + ip[1] + '</a>\n';
+        } else {
+          out += ln.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '\n';
+        }
+      }
+      return out;
+    }
     setInterval(function () {
       fetch('/wifi')
         .then(function (r) { return r.text(); })
-        .then(function (t) { document.getElementById('wifi').textContent = t; })
+        .then(function (t) { document.getElementById('wifi').innerHTML = renderWifi(t); })
         .catch(function () {});
     }, 1000);
   </script>

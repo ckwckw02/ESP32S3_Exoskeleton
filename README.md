@@ -25,7 +25,9 @@ Wi-Fi, BT 5 (LE), Dual Core + LP Core, 240MHz, Embedded PSRAM 8MB (AP_3v3)
 - **USB Mode:** "Hardware CDC and JTAG"
 
 ## Build
-Sketch uses 974786 bytes (11%) of program storage space. Maximum is 8257536 bytes.
+esptool v5.3.1
 
-Global variables use 47156 bytes (14%) of dynamic memory, leaving 280524 bytes for local variables. Maximum is 327680 bytes.
+Sketch uses 1046320 bytes (12%) of program storage space. Maximum is 8257536 bytes.
+
+Global variables use 48652 bytes (14%) of dynamic memory, leaving 279028 bytes for local variables. Maximum is 327680 bytes.
 

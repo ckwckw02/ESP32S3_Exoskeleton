@@ -161,9 +161,16 @@ typedef enum {
                       // pure position control, no phase time limits
   MODE_RPM     = 1,   // speed-only loop: comm_can_set_rpm, time-based phases
   MODE_EQUATION= 2,   // equation mode: computed lift/release rpm + times
-  MODE_POS     = 3    // position loop: comm_can_set_pos(target) only; no speed,
+  MODE_POS     = 3,   // position loop: comm_can_set_pos(target) only; no speed,
                       // no acceleration and no phase time limit — a phase ends
                       // when the motor is within APPROACH_TOL_DEG of its target
+  MODE_MIXED   = 4    // mixed loop, split by phase: "to Pos" runs the velocity
+                      // loop exactly like MODE_RPM (comm_can_set_rpm(Spd), phase
+                      // ends on the lift time), "to Zero" runs the position loop
+                      // exactly like MODE_POS (comm_can_set_pos(pos_zero), phase
+                      // ends on position tolerance). No cross-motor overlap —
+                      // a position release has no nominal end to count back from,
+                      // so each release fully completes before the next lift.
 } motor_mode_t;
 
 // True for the velocity-loop modes (RPM / equation), whose phases are driven by
@@ -172,6 +179,16 @@ typedef enum {
 // tolerance instead.
 static inline bool mode_is_velocity(motor_mode_t m) {
   return m == MODE_RPM || m == MODE_EQUATION;
+}
+
+// Per-phase variant of mode_is_velocity(): which loop drives THIS phase?
+// Mixed mode is the only mode that mixes the two — its lift (to-Pos) phase runs
+// the velocity loop while its release (to-Zero) phase runs the position loop —
+// so the phase-end rule (nominal time vs position tolerance) has to be decided
+// per phase. Every other mode uses the same loop for both phases.
+static inline bool mode_phase_is_velocity(motor_mode_t m, bool is_pos_phase) {
+  if (m == MODE_MIXED) return is_pos_phase;
+  return mode_is_velocity(m);
 }
 
 // Default duty applied to both motors while tight mode is active (duty loop).
@@ -186,11 +203,18 @@ typedef struct {
   float    pos;            // target position magnitude (deg), position modes only
   int32_t  spd_pos;        // speed for to-Pos phases, range -40000..40000
   int32_t  rpa_pos;        // acceleration for to-Pos phases, range 0..60000 (pos+spd only)
-  uint32_t approach_pos_ms;   // lift phase duration — velocity-loop modes only (pos+spd is pure position now)
+  uint32_t approach_pos_ms;   // lift phase duration — velocity-loop modes + mixed mode (pos+spd is pure position now)
   // --- "To Zero" group (R->0 and L->0 phases, target is always 0) ---
   int32_t  spd_zero;       // speed for to-Zero phases, range -40000..40000
   int32_t  rpa_zero;       // acceleration for to-Zero phases (pos+spd only)
   uint32_t approach_zero_ms;  // release phase nominal time — velocity-loop modes only
+  // to-Zero target magnitude (deg) for the position-loop releases (pos+spd /
+  // position / mixed), 0 = the true origin. Signed per side like "pos" (right
+  // -pos_zero, left +pos_zero), so a non-zero value stops short of zero on the
+  // lift side and keeps a little cable preload instead of going slack.
+  // Ignored by the pure velocity-loop modes (RPM / equation), whose releases
+  // end on the zero band + nominal time.
+  float    pos_zero;
   // --- shared ---
   uint32_t cooldown_ms;       // idle wait before each "to Pos" phase
   // Cross-motor overlap window (velocity-loop modes only): the opposite side's
@@ -198,7 +222,7 @@ typedef struct {
   // motors are commanded together for that window (one lift, one release).
   uint32_t overlap_ms;
   // --- control mode (exactly one active at a time) ---
-  motor_mode_t mode;          // MODE_POS_SPD / MODE_RPM / MODE_EQUATION / MODE_POS
+  motor_mode_t mode;          // MODE_POS_SPD / MODE_RPM / MODE_EQUATION / MODE_POS / MODE_MIXED
   // --- tight mode duty (duty loop magnitude, 0..TIGHT_DUTY_MAX) ---
   // Runtime-adjustable from the web UI; the control task streams +/- this
   // value to the two motors while tight mode is active.
@@ -228,6 +252,7 @@ static motor_params_t g_params = {
   .spd_zero = 10000,
   .rpa_zero = 10000,
   .approach_zero_ms = 500,
+  .pos_zero = 0.0f,
   .cooldown_ms = 0,
   .overlap_ms = 0,
   .mode = MODE_POS_SPD,
@@ -290,7 +315,7 @@ static void motor_equation_compute(motor_params_t *p) {
 //   L -> Pos  (cooldown first, wait until approached)
 //   L -> 0    (wait until approached)
 //
-// Four control modes share this sequence:
+// Five control modes share this sequence:
 //   pos+spd loop : comm_can_set_pos_spd(target, Spd, RPA) to the active motor;
 //                  a phase ends ONLY when the position is within tolerance of
 //                  the target (pure position control, no time limit — STOP or
@@ -307,6 +332,18 @@ static void motor_equation_compute(motor_params_t *p) {
 //   equation     : like speed-only, but lift (to-Pos) and release (to-Zero)
 //                  rpm/times come from the gait-geometry model
 //                  (motor_equation_compute).
+//   mixed        : the two loops split by phase — "to Pos" is exactly the
+//                  speed-only lift (comm_can_set_rpm(Spd), ends on the lift
+//                  time) and "to Zero" is exactly the position-loop release
+//                  (comm_can_set_pos(pos_zero), ends on position tolerance, no
+//                  time limit). The idle side keeps its position-loop hold
+//                  instead of an rpm 0 frame. mode_phase_is_velocity() is what
+//                  makes the phase-end rule and the TX path follow the loop
+//                  selected for THIS phase. No overlap: see below.
+//
+// Mixed mode never overlaps: a position-loop release has no nominal end time
+// for the overlap window to count back from, so each release fully completes
+// (position tolerance) before the opposite lift starts.
 //
 // Cross-motor overlap (speed-only + equation, continuous run only): during the
 // last overlap_ms of a release phase's nominal time the OPPOSITE side's lift
@@ -442,6 +479,19 @@ static bool motor_approached(const motor_status_t *st, float target) {
   return fabsf(st->motor_pos - target) <= APPROACH_TOL_DEG;
 }
 
+// Human-readable mode label for /status and /set_mode. Mixed mode spells out
+// which loop runs which phase, since that is the one thing a user must not
+// have to guess.
+static const char *motor_mode_name(motor_mode_t m) {
+  switch (m) {
+    case MODE_POS_SPD: return "POS_SPD (pos+spd)";
+    case MODE_RPM:     return "RPM (speed-only)";
+    case MODE_POS:     return "POS (position loop)";
+    case MODE_MIXED:   return "MIXED (velocity to Pos, position to Zero)";
+    default:           return "EQUATION (equation)";
+  }
+}
+
 // Send a pos_spd command with CAN TX serialization.
 static void motor_cmd_pos_spd(uint8_t id, float pos, int32_t spd, int32_t rpa) {
   xSemaphoreTake(can_tx_mux, portMAX_DELAY);
@@ -509,6 +559,33 @@ static void motor_cmd_duty(uint8_t id, float duty) {
   xSemaphoreGive(can_tx_mux);
 }
 
+// Mixed mode: park the motor that is NOT in its own phase. Its last frame was an
+// rpm command from the velocity-loop lift and a velocity loop holds its last
+// target, so it must keep being commanded or it keeps running. It is handed to
+// the controller's position loop at the position where the time-based lift left
+// it — latched once in g_hold_pos[], not re-read from feedback every cycle,
+// because tracking the live position would just follow the motor's own drift
+// (i.e. not hold at all). A latched target also stays stiff against the elastic
+// cable load, unlike the rpm 0 hold the pure velocity modes use.
+// Validity is a bitmask so a motor's latch is dropped the moment it gets its own
+// (velocity) phase again, and on stop / CAN watchdog.
+static uint8_t g_hold_latched = 0;
+static float   g_hold_pos[2] = { 0.0f, 0.0f }; // [0]=left, [1]=right
+static inline uint8_t hold_index(uint8_t id) {
+  return (id == MOTOR_LEFT_CAN_ID) ? 0 : 1;
+}
+
+static void motor_hold_latched(uint8_t id) {
+  uint8_t i = hold_index(id);
+  if (!(g_hold_latched & BRAKE_BIT(id))) {
+    // First idle cycle for this motor: capture where it actually is.
+    const motor_status_t *st = (id == MOTOR_RIGHT_CAN_ID) ? &motor_right : &motor_left;
+    g_hold_pos[i]    = st->motor_pos;
+    g_hold_latched  |= BRAKE_BIT(id);
+  }
+  motor_cmd_pos(id, g_hold_pos[i]);
+}
+
 // ============================================================================
 // Control task: runs at 100 Hz (CAN RX + TX rate).
 //   - drains all pending TWAI frames into the motor status structs
@@ -557,6 +634,7 @@ static void control_task(void *arg) {
           g_phase = PHASE_IDLE;
           g_brake_mask = 0;
           g_release_pending = 0;
+          g_hold_latched = 0; // mixed mode: forget any parked position-loop target
           // Reset stale motor status so the web UI shows zeros, not the last
           // pre-drop snapshot.
           portENTER_CRITICAL(&motor_mux);
@@ -583,6 +661,7 @@ static void control_task(void *arg) {
       g_oneshot_req = 0;
       g_phase = (g_oneshot_active == ONESHOT_LEFT) ? PHASE_L_TO_POS : PHASE_R_TO_POS;
       g_phase_start_ms = millis();
+      g_hold_latched = 0; // mixed mode: park the idle side from where it is now
     }
 
     if (g_tight && !g_can_error) {
@@ -604,6 +683,10 @@ static void control_task(void *arg) {
       if (g_phase == PHASE_IDLE) {
         g_phase = PHASE_R_TO_POS;
         g_phase_start_ms = millis();
+        // Mixed mode: every motor is parked afresh from wherever it is NOW. A
+        // latch surviving from a previous run/one-shot would drive the idle side
+        // back to an angle from before it was moved or re-zeroed.
+        g_hold_latched = 0;
       }
 
       if (g_phase == PHASE_COOLDOWN) {
@@ -640,11 +723,14 @@ static void control_task(void *arg) {
           case PHASE_R_TO_POS:
             id = MOTOR_RIGHT_CAN_ID; target = -p.pos; is_pos_phase = true; break; // right uses negative pos
           case PHASE_R_TO_ZERO:
-            id = MOTOR_RIGHT_CAN_ID; target = 0.0f;   is_pos_phase = false; break;
+            // to-Zero target: pos_zero (deg, 0 = true origin) for the
+            // position-loop releases, signed per side. Ignored by the pure
+            // velocity-loop modes, which end on the zero band instead.
+            id = MOTOR_RIGHT_CAN_ID; target = -p.pos_zero; is_pos_phase = false; break;
           case PHASE_L_TO_POS:
             id = MOTOR_LEFT_CAN_ID;  target = p.pos;  is_pos_phase = true; break; // left uses positive pos
           case PHASE_L_TO_ZERO:
-            id = MOTOR_LEFT_CAN_ID;  target = 0.0f;   is_pos_phase = false; break;
+            id = MOTOR_LEFT_CAN_ID;  target = p.pos_zero;  is_pos_phase = false; break;
           default:
             break;
         }
@@ -677,7 +763,7 @@ static void control_task(void *arg) {
         // for that window (one lift, one release). 0 disables the overlap.
         // Never in one-shot mode: a one-shot cycle commands one side only.
         uint32_t overlap_start = 0;
-        if (!is_pos_phase && !g_oneshot_active && mode_is_velocity(p.mode) && p.overlap_ms > 0) {
+        if (!is_pos_phase && !g_oneshot_active && mode_phase_is_velocity(p.mode, is_pos_phase) && p.overlap_ms > 0) {
           overlap_start = (timeout > p.overlap_ms) ? (timeout - p.overlap_ms) : 0;
         }
         // Nominal lift duration of the opposite side — the hard cap for the
@@ -694,7 +780,7 @@ static void control_task(void *arg) {
         //     if that release motor has not physically reached the zero band
         //     yet; the phase never waits for it.
         bool done;
-        if (mode_is_velocity(p.mode)) {
+        if (mode_phase_is_velocity(p.mode, is_pos_phase)) {
           if (is_pos_phase) {
             // Lift: purely time-based.
             done = elapsed >= timeout;
@@ -737,11 +823,11 @@ static void control_task(void *arg) {
               // there — a velocity loop at rpm 0 would oscillate against the
               // cable load, and a 0 A cut would free-coast.
               if (p.mode == MODE_POS_SPD) {
-                motor_cmd_pos_spd(id, 0.0f, cmd_spd, cmd_rpa);
-              } else if (p.mode == MODE_POS) {
-                // Position loop holds its last target, so a final pos 0 command
-                // parks the motor at the origin.
-                motor_cmd_pos(id, 0.0f);
+                motor_cmd_pos_spd(id, target, cmd_spd, cmd_rpa);
+              } else if (p.mode == MODE_POS || p.mode == MODE_MIXED) {
+                // Position loop holds its last target, so a final pos command
+                // parks the motor at its to-Zero position (pos_zero).
+                motor_cmd_pos(id, target);
               } else {
                 // Brake-aware hold on BOTH motors: whichever is latched in the
                 // zero band (the finished side, or the idle side resting at
@@ -762,7 +848,7 @@ static void control_task(void *arg) {
             // paths below). Without this the lagging side would sit at rpm 0
             // short of zero and the next lift would start from there,
             // ratcheting the position up cycle after cycle.
-            if (!is_pos_phase && mode_is_velocity(p.mode) &&
+            if (!is_pos_phase && mode_phase_is_velocity(p.mode, is_pos_phase) &&
                 !(g_brake_mask & BRAKE_BIT(id))) {
               g_release_pending |= BRAKE_BIT(id);
             }
@@ -801,12 +887,19 @@ static void control_task(void *arg) {
         if (g_phase != PHASE_IDLE && !tx_skip) {
           if (p.mode == MODE_POS_SPD) {
             motor_cmd_pos_spd(id, target, cmd_spd, cmd_rpa);
-          } else if (p.mode == MODE_POS) {
+          } else if (!mode_phase_is_velocity(p.mode, is_pos_phase)) {
             // Position loop: only the target position goes on the bus — no
             // speed, no acceleration and no time constant. The controller's own
             // position loop runs the move; the opposite motor keeps its last
-            // target (the controller holds it), so no hold frames are needed.
+            // target (the controller holds it), so no hold frames are needed —
+            // except in mixed mode, where its last frame was an rpm command.
+            // Covers MODE_POS (both phases) and mixed mode's to-Zero phase.
             motor_cmd_pos(id, target);
+            if (p.mode == MODE_MIXED) {
+              // This motor is driving again, so its parked target no longer applies.
+              g_hold_latched &= ~BRAKE_BIT(id);
+              motor_hold_latched((id == MOTOR_RIGHT_CAN_ID) ? MOTOR_LEFT_CAN_ID : MOTOR_RIGHT_CAN_ID);
+            }
           } else {
             // Speed-only loop: R->Pos = -|Spd|, R->0 = +|Spd|, L->Pos = +|Spd|,
             // L->0 = -|Spd|. The other motor is held at rpm 0 every cycle because a
@@ -819,6 +912,7 @@ static void control_task(void *arg) {
             if (is_pos_phase) {
               g_brake_mask &= ~BRAKE_BIT(id);
               g_release_pending &= ~BRAKE_BIT(id);
+              g_hold_latched &= ~BRAKE_BIT(id); // lifting again: drop its parked target
             }
             int32_t other_rpm = 0;
             bool other_lift = false;
@@ -853,6 +947,11 @@ static void control_task(void *arg) {
             // rpm 0 hold.
             if (other_lift) {
               motor_cmd_rpm(other_id, other_rpm);
+            } else if (p.mode == MODE_MIXED) {
+              // Mixed mode lift phase: park the idle side with the position loop
+              // instead of an rpm 0 frame (a velocity loop at 0 rpm fights the
+              // elastic cable load and oscillates).
+              motor_hold_latched(other_id);
             } else if (g_release_pending & BRAKE_BIT(other_id)) {
               motor_release_hold(other_id, p);
             } else if (g_brake_mask & BRAKE_BIT(other_id)) {
@@ -876,6 +975,7 @@ static void control_task(void *arg) {
       g_oneshot_req = 0;
       g_brake_mask = 0;     // motors are already at 0 A; reset the latch
       g_release_pending = 0;
+      g_hold_latched = 0;   // mixed mode: reset any parked position-loop target
     }
 
     vTaskDelay(pdMS_TO_TICKS(10)); // 100 Hz control cycle
